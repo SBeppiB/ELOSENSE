@@ -1,0 +1,21 @@
+[package]
+name = "elosense-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop interface for the ELOSENSE dictionary"
+license = "MIT"
+
+[lib]
+name = "elosense_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+elosense = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+
+[dev-dependencies]
+serde_json = "1"

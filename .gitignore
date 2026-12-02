@@ -1,0 +1,39 @@
+# Rust build outputs
+/target
+/src-tauri/target
+
+# Generated SQLite databases and sidecars
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+/elosense.db
+/elosense.db-shm
+/elosense.db-wal
+
+# Desktop interface
+/node_modules
+/src-tauri/gen
+/ui/main.js
+
+# Build outputs and binaries
+/dist
+/build
+/out
+*.exe
+*.dll
+*.pdb
+*.lib
+
+# Local configuration, secrets, logs
+.env
+.env.*
+*.local
+*.log
+
+# OS and editor caches
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

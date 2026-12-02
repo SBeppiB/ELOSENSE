@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>Elosense</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="rail">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">E</span>
+          <div class="brand-text">
+            <span class="brand-name">ELOSENSE</span>
+            <span class="brand-sub">local lexicon</span>
+          </div>
+        </div>
+
+        <nav class="rail-nav" aria-label="Primary">
+          <button class="rail-action" type="button" id="nav-search">
+            <span class="rail-glyph" aria-hidden="true">⌕</span>
+            Search
+            <kbd>/</kbd>
+          </button>
+          <button class="rail-action" type="button" data-index>
+            <span class="rail-glyph" aria-hidden="true">↻</span>
+            Reindex
+          </button>
+          <button class="rail-action" type="button" data-settings>
+            <span class="rail-glyph" aria-hidden="true">⚙</span>
+            Settings
+          </button>
+        </nav>
+
+        <div class="rail-foot">
+          <span class="rail-count" id="rail-entries">0 entries</span>
+          <span class="status-line" id="rail-status" data-state="idle">
+            <span class="status-dot" aria-hidden="true"></span>
+            Loading…
+          </span>
+          <span class="rail-note">Markdown is the source of truth</span>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="search-bar">
+          <div class="search-wrap">
+            <div class="search-field">
+              <svg
+                class="search-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                aria-hidden="true"
+              >
+                <circle cx="10.5" cy="10.5" r="6.5" />
+                <path d="m15.5 15.5 5 5" />
+              </svg>
+              <input
+                id="search"
+                type="text"
+                placeholder="Search a word, definition, or synonym"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-controls="suggestions"
+                aria-expanded="false"
+                aria-label="Search the dictionary"
+              />
+              <kbd class="search-hint" aria-hidden="true">/</kbd>
+            </div>
+            <div
+              id="suggestions"
+              class="suggestions"
+              role="listbox"
+              aria-label="Word suggestions"
+              hidden
+            ></div>
+          </div>
+        </header>
+
+        <section id="view" class="view" aria-live="polite"></section>
+      </main>
+    </div>
+
+    <div id="settings-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
+      <div class="modal-panel">
+        <header class="modal-head">
+          <div>
+            <p class="eyebrow">Preferences</p>
+            <h2 id="settings-title">Settings</h2>
+          </div>
+          <button class="icon-button" type="button" id="settings-close" aria-label="Close settings">✕</button>
+        </header>
+
+        <div class="modal-body">
+          <section class="settings-group">
+            <h3 class="settings-heading">Search</h3>
+            <label class="field">
+              <span class="field-label">Results per search</span>
+              <span class="field-hint">How many entries to retrieve at once.</span>
+              <select id="setting-limit">
+                <option value="5">5 entries</option>
+                <option value="10">10 entries</option>
+                <option value="20">20 entries</option>
+                <option value="50">50 entries</option>
+              </select>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="setting-exact" />
+              <span>
+                <span class="field-label">Open exact matches immediately</span>
+                <span class="field-hint">Skip the result list when the query is an exact headword.</span>
+              </span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="setting-kind" />
+              <span>
+                <span class="field-label">Show match labels</span>
+                <span class="field-hint">Mark results as exact, prefix, synonym, fuzzy, or definition.</span>
+              </span>
+            </label>
+          </section>
+
+          <section class="settings-group">
+            <h3 class="settings-heading">Index</h3>
+            <div class="stat-grid">
+              <div class="stat-cell">
+                <span class="stat-value" id="stat-entries">—</span>
+                <span class="stat-label">entries</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-value" id="stat-synonyms">—</span>
+                <span class="stat-label">synonyms</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-value" id="stat-antonyms">—</span>
+                <span class="stat-label">antonyms</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-value" id="stat-size">—</span>
+                <span class="stat-label">database</span>
+              </div>
+            </div>
+            <p class="index-note" id="stat-last-index">No indexing run recorded yet.</p>
+            <button class="button button-primary" type="button" data-index>Index dictionary</button>
+          </section>
+
+          <section class="settings-group">
+            <h3 class="settings-heading">Storage</h3>
+            <div class="path-row">
+              <span class="field-label">Dictionary</span>
+              <code id="stat-dictionary">—</code>
+            </div>
+            <div class="path-row">
+              <span class="field-label">Database</span>
+              <code id="stat-database">—</code>
+            </div>
+            <p class="field-hint">The SQLite database is disposable and can always be rebuilt from the Markdown files.</p>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

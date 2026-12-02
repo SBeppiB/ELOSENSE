@@ -1,0 +1,17 @@
+[package]
+name = "elosense"
+version = "0.1.0"
+edition = "2024"
+description = "A small, local-first dictionary search engine"
+license = "MIT"
+
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[[bench]]
+name = "search"
+harness = false

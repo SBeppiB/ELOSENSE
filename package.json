@@ -1,0 +1,17 @@
+{
+  "name": "elosense-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "watch": "tsc -p tsconfig.json --watch",
+    "dev": "npm run build && tauri dev",
+    "desktop": "npm run build && tauri build --no-bundle",
+    "bundle": "npm run build && tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "typescript": "^5.9.0"
+  }
+}
