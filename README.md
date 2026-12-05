@@ -17,7 +17,7 @@ benchmarks, see [ELOSENSE-Project-Brief.md](ELOSENSE-Project-Brief.md).
 - Prefix autocomplete backed by a SQLite index.
 - Partial-word full-text search across definitions, synonyms, antonyms,
   examples, and sources.
-- SymSpell-style typo correction and fuzzy word matching.
+- Deterministic typo correction with padded bigram/trigram candidate generation and exact Levenshtein verification.
 - Exact synonym and antonym lookup.
 - Deterministic ordering and result limits.
 - Incremental indexing based on a content fingerprint.
@@ -56,6 +56,7 @@ cargo run --release -- suggest ser
 cargo run --release -- show serendipity
 cargo run --release -- stats
 cargo run --release -- lint
+cargo run --release -- organize
 ```
 
 Use another dictionary or database:
@@ -91,8 +92,10 @@ dependency.
 The app looks for the dictionary in this order:
 
 1. `ELOSENSE_DICTIONARY`, if set.
-2. `./dictionary`, when run from the repository.
-3. The platform application-data directory, created on first launch.
+2. A `dictionary` directory in the working directory or one of its parents.
+3. A `dictionary` directory near the executable, so a directly launched build
+   still finds the repository dictionary.
+4. The platform application-data directory, created on first launch.
 
 The database lives at `ELOSENSE_DB` when set, otherwise
 `<app-data>/elosense.db`. On Windows the app-data directory is
@@ -101,6 +104,54 @@ The database lives at `ELOSENSE_DB` when set, otherwise
 The interface intentionally has no file picker or Markdown editor. Editing
 stays in the user's editor of choice; use **Reindex** after changing files. The
 SQLite database is still disposable.
+
+### Obsidian vault
+
+The dictionary directory is also a valid Obsidian vault. Wiki links in
+synonyms and antonyms already resolve as normal Obsidian links. To keep a large
+collection browsable, `organize` moves each entry into two nested letter
+folders, for example `Serendipity` becomes `dictionary/s/se/serendipity.md`:
+
+```sh
+cargo run --release -- organize
+```
+
+It leaves filenames unchanged, skips hidden folders such as `.obsidian`, and
+refuses to overwrite an existing file. Reindex afterwards. To open the vault,
+choose **Open folder as vault** in Obsidian and select the `dictionary` folder.
+The desktop app searches nested folders recursively.
+
+### Adding words without typing
+
+The release executable embeds WordNet 3.0, so importing is a button, not a
+terminal command. Use **Add words** in the left rail, or open **Settings → Add
+words**, choose a batch size, and click **Import words**. The app writes the
+Markdown entries, reindexes, and updates the counts automatically.
+
+- Existing words are never overwritten.
+- The import runs in a background worker, so the window stays responsive.
+- No Python, no downloaded WordNet files, and no network are needed at runtime.
+- Pressing the button again imports the next batch, most common words first.
+- The single executable contains the importer and the WordNet data.
+
+Imported entries use WordNet's definitions and examples and are a starting
+point, not a substitute for editing the words you care about. To regenerate the
+embedded data, see `tools/build_wordnet_bundle.py`; that build-time helper is
+not required to use the app.
+
+To import another source, convert it to the same Markdown shape first. A CSV or
+JSON exporter only needs to emit one file per word with the front matter shown
+below.
+
+### One-click control panel
+
+The app itself is the normal one-click path: **ELOSENSE** on the desktop opens
+the release executable, and **Add words** in the app imports WordNet directly.
+
+The optional **Elosense Control** shortcut adds a separate launcher for opening
+the app, importing words, reindexing, opening the Obsidian vault, and opening
+the dictionary folder. It is only a convenience wrapper; the executable does
+not depend on it.
 
 Keyboard controls:
 
@@ -164,7 +215,7 @@ Rules:
   and `rarity`.
 - The three levels are integers from 1 to 5.
 - `## Definition` is required and must not be empty.
-- `## Examples` is required and must contain exactly three list items.
+- `## Examples` is optional and may contain up to three list items.
 - `## Synonyms`, `## Antonyms`, and `## Source` are optional.
 - Words must be unique ignoring case. `lint` and `index` report duplicates.
 - Wiki-link aliases and headings (`[[target|alias]]`, `[[target#heading]]`)
@@ -198,7 +249,7 @@ system locale, randomness, network state, or external services.
 | Module | Responsibility |
 | --- | --- |
 | `entry` | Parse and validate Markdown entries. No database code. |
-| `typo` | Deletion-key generation and Levenshtein distance. |
+| `typo` | Padded gram hashing, segment candidate generation, and Levenshtein distance. |
 | `store` | SQLite schema, incremental writes, reads, and counts. |
 | `index` | Directory scanning, incremental synchronization, and linting. |
 | `search` | Deterministic search and autocomplete orchestration. |
@@ -212,31 +263,42 @@ dependency on the CLI or desktop app. Both frontends use the same public
 
 ### Indexing
 
-`Indexer::sync` scans the dictionary, reads each Markdown file, and computes a
-64-bit FNV-1a content fingerprint. Only files whose fingerprint differs from
-the stored value are parsed and rewritten. Modification time and size are
-recorded when a file is parsed for diagnostics, but they are not trusted for
-change detection: a same-size edit that preserves the timestamp is still
-detected. All writes for
-one scan occur in a single transaction. Removed files have their entry,
-relations, typo keys, and full-text row deleted. A parse or database error rolls
-back the entire pass, leaving the previous index intact.
+`Indexer::sync` validates the dictionary directory, then records every Markdown
+file in a temporary SQLite table while streaming the directory tree. It does not
+build a list of all entries or file contents in memory.
 
-The trade-off is deliberate: every unchanged file is read on each pass, but no
-unchanged file is parsed or written. Hashing is fast compared with Markdown
-parsing and keeps change detection correct without a platform-specific
-filesystem watcher.
+Files are processed in deterministic keyset batches of 2,000. Each batch reads
+one file at a time, computes a 64-bit FNV-1a content fingerprint, and compares it
+with the stored value. Only files whose fingerprint differs are parsed and
+rewritten. Each batch is its own transaction, which keeps the write-ahead log
+bounded and lets an interrupted import resume from the last committed batch on
+the next run. Removed files are detected by an anti-join against the temporary
+scan table and deleted in batches. A parse or database error rolls back the
+current batch, leaving earlier committed batches intact and resumable.
+
+Modification time and size are recorded for diagnostics but are not trusted for
+change detection: a same-size edit that preserves the timestamp is still
+detected by the content hash. Every unchanged file is read and hashed on each
+pass, but no unchanged file is parsed or written.
 
 The database contains:
 
 - `entries`: validated metadata and source file state.
 - `entry_terms`: normalized synonyms and antonyms, indexed by folded term.
-- `typo_keys`: SymSpell deletion variants for each word.
-- `entry_fts`: an FTS5 index over words, definitions, relations, examples, and
-  sources.
+- `typo_grams`: a contentless FTS5 index of padded bigram hashes per headword.
+- `typo_trigrams`: a contentless FTS5 index of padded trigram hashes for words
+  of seven or more characters, used to keep long-query typo candidate sets
+  selective.
+- `entry_fts`: a contentless FTS5 index over words, definitions, relations,
+  examples, and sources.
 
-The schema is created automatically. The database is disposable; deleting it
-and running `index` rebuilds everything.
+Contentless FTS5 tables store only the inverted index; the display text lives
+once in `entries` and `entry_terms`. The schema is versioned with
+`PRAGMA user_version`. Opening a version 1 database rebuilds the derived indexes
+in place and vacuums the old pages; opening a version 2 database rebuilds only
+the trigram index. Neither requires users to recreate entries.
+
+The database is disposable; deleting it and running `index` rebuilds everything.
 
 ## Development
 
@@ -309,36 +371,47 @@ before making performance claims.
   no accidental collision is plausible for a dictionary of this size.
 - Every unchanged file is read and hashed on each pass. This is the cost of
   correct change detection without a filesystem watcher.
-- An initial index runs in one write transaction. On very large dictionaries
-  this produces a large WAL file and holds a long-lived write lock, but it
-  keeps the index atomic. After the commit, SQLite reuses the WAL while the app
-  stays open and removes it on exit; the Settings panel reports main, WAL, and
-  shared-memory bytes together.
+- Indexing commits in bounded batches of 2,000 files rather than one giant
+  transaction. Each batch is atomic; an interrupted multi-batch import resumes
+  from the last committed batch on the next run. After commits, SQLite reuses
+  the WAL while the app stays open and removes it on exit; the Settings panel
+  reports main, WAL, and shared-memory bytes together.
 - Full-text search is word-prefix based, not general substring or phrase search.
-- Fuzzy matching operates on single query tokens.
-- There is no schema migration framework. Delete and rebuild the database after
-  an incompatible schema change.
+- Fuzzy matching operates on single query tokens. Candidate generation picks
+  `d + 1` non-overlapping padded bigrams or trigrams, preferring rare ones from
+  the gram vocabulary. Any word within `d` edits must contain at least one of
+  those spaced grams. Candidates are verified with full Levenshtein distance, so
+  it is not a probabilistic or lossy correction.
+- The schema uses `PRAGMA user_version` and migrates version 1 and version 2
+  databases in place. A database whose schema is newer than the application is
+  not modified.
 - The desktop app reads the dictionary path from `ELOSENSE_DICTIONARY` or the
   app-data default; it does not yet include a folder picker.
 
-## Audit notes
+## Scalability audit notes
 
-This version was reviewed for correctness and measured performance before the
-desktop interface was added. The changes were deliberately small:
+The million-entry upgrade kept the existing architecture and changed only what
+the measurements justified:
 
-- **Change detection.** Modification time plus size was replaced with a
-  content fingerprint, closing a real missed-edit case. A regression test
-  rewrites a file with the same size, restores its original timestamp, and
-  verifies that the entry still updates.
-- **Search gating.** Prefix, fuzzy, and full-text stages now stop once the
-  requested result count is full. Fuzzy matching remains a fallback only when
-  no exact, relation, or prefix match exists. Result order is unchanged.
-- **Failure recovery.** Tests now cover parse failures, duplicate-word
-  failures, and file deletion, verifying that a failed pass leaves the previous
-  index and every derived table intact.
-- **Storage compatibility.** Opening an older database adds the
-  `content_hash` column in place; the first pass then reindexes all entries
-  once. Rebuilding from Markdown remains the supported recovery path.
+- **Typo storage.** The old SymSpell table stored every full deletion variant in
+  two redundant B-trees. At 10,000 entries it consumed 86 MiB of a 96 MiB
+  database. It is replaced by contentless FTS5 bigram and trigram indexes plus
+  exact Levenshtein verification. Each headword stores a linear number of grams
+  instead of a quadratic number of deletion variants, and the frequency-aware
+  spaced-gram selection keeps candidate sets bounded without sacrificing
+  correctness.
+- **Full-text storage.** `entry_fts` is now contentless, removing the duplicate
+  copy of definitions, examples, relations, and sources. BM25 ranking still uses
+  the full positional index.
+- **Indexing memory and recovery.** Directory scanning streams into a temporary
+  SQLite table, and files are parsed and written in bounded keyset batches
+  instead of one unbounded pass.
+- **Schema migration.** Version 1 databases rebuild their derived typo and FTS
+  indexes from the existing relational rows, then vacuum reclaimed pages.
+  Version 2 databases only rebuild the new trigram index.
+- **Search indexes.** Relation lookup uses a composite
+  `(folded, kind, entry_id)` index; exact, prefix, autocomplete, and typo lookup
+  all use their appropriate index rather than scanning the dictionary.
 - **No new runtime dependencies.** The library still depends only on
   `rusqlite`; the desktop shell adds Tauri and Serde in its own crate.
 

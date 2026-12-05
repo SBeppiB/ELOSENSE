@@ -59,6 +59,13 @@ interface IndexSummary {
   durationMs: number;
 }
 
+interface ImportSummary {
+  imported: number;
+  skipped: number;
+  entries: number;
+  durationMs: number;
+}
+
 interface Status {
   stats: Stats;
   dictionaryPath: string;
@@ -189,6 +196,7 @@ let storedIndex = loadLastIndex();
 let suggestions: string[] = [];
 let activeSuggestion = -1;
 let indexing = false;
+let importing = false;
 let history: View[] = [];
 let currentView: View = { kind: "home" };
 let searchSerial = 0;
@@ -206,6 +214,7 @@ const toastElement = element<HTMLDivElement>("#toast");
 const limitSelect = element<HTMLSelectElement>("#setting-limit");
 const exactCheckbox = element<HTMLInputElement>("#setting-exact");
 const kindCheckbox = element<HTMLInputElement>("#setting-kind");
+const importLimitInput = element<HTMLInputElement>("#import-limit");
 
 function formatDuration(milliseconds: number): string {
   if (milliseconds < 1000) {
@@ -392,6 +401,12 @@ function renderEntry(entry: Entry): string {
   const examples = entry.examples
     .map((example) => `<li>${escapeHtml(example)}</li>`)
     .join("");
+  const examplesSection = entry.examples.length
+    ? `<section class="examples">
+      <h2 class="section-label">Examples</h2>
+      <ol>${examples}</ol>
+    </section>`
+    : "";
   const source = entry.source
     ? `<section class="source">
         <h2 class="relation-title">Source</h2>
@@ -414,10 +429,7 @@ function renderEntry(entry: Entry): string {
       ${relationsMarkup("Synonyms", entry.synonyms, "synonym")}
       ${relationsMarkup("Antonyms", entry.antonyms, "antonym")}
     </section>
-    <section class="examples">
-      <h2 class="section-label">Examples</h2>
-      <ol>${examples}</ol>
-    </section>
+    ${examplesSection}
     ${source}
   </article>`;
 }
@@ -504,13 +516,23 @@ function renderStatus(): void {
     setText("stat-last-index", "No indexing run recorded yet.");
   }
 
+  const busy = indexing || importing;
   const indexButtons = document.querySelectorAll<HTMLButtonElement>("[data-index]");
   indexButtons.forEach((button) => {
-    button.disabled = indexing;
-    if (indexing && button.classList.contains("button-primary")) {
-      button.textContent = "Indexing…";
+    button.disabled = busy;
+    if (button.classList.contains("button-primary")) {
+      button.textContent = indexing ? "Indexing…" : "Index dictionary";
     }
   });
+
+  const importButtons = document.querySelectorAll<HTMLButtonElement>("[data-import]");
+  importButtons.forEach((button) => {
+    button.disabled = busy;
+    if (button.classList.contains("button-primary")) {
+      button.textContent = importing ? "Importing…" : "Import words";
+    }
+  });
+  importLimitInput.disabled = busy;
 }
 
 async function refreshStatus(): Promise<void> {
@@ -665,6 +687,40 @@ async function openWord(word: string): Promise<void> {
     await runSearch(word);
   } catch (error) {
     showToast(`Could not open “${word}”: ${String(error)}`, "error");
+  }
+}
+
+async function runImport(): Promise<void> {
+  if (importing || indexing) {
+    return;
+  }
+
+  const limit = Math.max(
+    100,
+    Math.min(10000, Number(importLimitInput.value) || 1000),
+  );
+  importing = true;
+  renderStatus();
+
+  try {
+    const summary = await invoke<ImportSummary>("import_wordnet", { limit });
+    suggestionCache.clear();
+    await refreshStatus();
+    const skipped =
+      summary.skipped > 0
+        ? ` · ${summary.skipped.toLocaleString()} already existed`
+        : "";
+    showToast(
+      `Imported ${summary.imported.toLocaleString()} words${skipped}. ${summary.entries.toLocaleString()} entries indexed in ${formatDuration(summary.durationMs)}.`,
+    );
+    if (currentView.kind === "home") {
+      renderView();
+    }
+  } catch (error) {
+    showToast(`Import failed: ${String(error)}`, "error");
+  } finally {
+    importing = false;
+    renderStatus();
   }
 }
 
@@ -839,6 +895,10 @@ function bindEvents(): void {
   document.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
 
+    if (target.closest("[data-import]")) {
+      void runImport();
+      return;
+    }
     if (target.closest("[data-index]")) {
       void runIndex();
       return;

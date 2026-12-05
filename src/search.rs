@@ -7,11 +7,13 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use rusqlite::{params, params_from_iter, types::Value};
+use rusqlite::{OptionalExtension, params};
 
 use crate::entry::{Entry, fold_word};
 use crate::store::{self, Store, StoreError};
-use crate::typo::{deletion_keys, levenshtein, max_edit_distance};
+use crate::typo::{
+    choose_spaced_grams, gram_width, levenshtein, max_edit_distance, positioned_grams,
+};
 
 const MAX_RESULTS: usize = 100;
 const MAX_CORRECTIONS: usize = 5;
@@ -208,25 +210,43 @@ impl<'store> SearchEngine<'store> {
         hits: &mut Vec<SearchHit>,
         limit: usize,
     ) -> Result<(), StoreError> {
-        let mut statement = self.store.connection().prepare_cached(
-            "SELECT DISTINCT entry_id, kind
-             FROM entry_terms
-             WHERE folded = ?1
-             ORDER BY CASE kind WHEN 'synonym' THEN 0 ELSE 1 END, entry_id
-             LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![folded, (limit * 2) as i64], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
+        for (kind, match_kind) in [
+            ("synonym", MatchKind::Synonym),
+            ("antonym", MatchKind::Antonym),
+        ] {
+            let remaining = limit.saturating_sub(hits.len());
+            if remaining == 0 {
+                break;
+            }
 
-        for row in rows {
-            let (id, kind) = row?;
-            let kind = if kind == "synonym" {
-                MatchKind::Synonym
-            } else {
-                MatchKind::Antonym
+            let ids = {
+                // The composite `(folded, kind, entry_id)` index satisfies the
+                // equality filter and the deterministic ordering without a
+                // temporary sort.
+                let mut statement = self.store.connection().prepare_cached(
+                    "SELECT DISTINCT entry_id
+                     FROM entry_terms
+                     WHERE folded = ?1 AND kind = ?2
+                     ORDER BY entry_id
+                     LIMIT ?3",
+                )?;
+                statement
+                    .query_map(params![folded, kind, remaining as i64], |row| {
+                        row.get::<_, i64>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
             };
-            push_entry(self.store.connection(), id, kind, seen, hits, limit)?;
+
+            for id in ids {
+                push_entry(
+                    self.store.connection(),
+                    id,
+                    match_kind,
+                    seen,
+                    hits,
+                    limit,
+                )?;
+            }
         }
 
         Ok(())
@@ -279,35 +299,72 @@ impl<'store> SearchEngine<'store> {
         }
 
         let distance_limit = max_edit_distance(query_length);
-        let keys = deletion_keys(folded, distance_limit);
-        let placeholders = std::iter::repeat_n("?", keys.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let width = gram_width(query_length, distance_limit);
+        let grams = positioned_grams(folded, width);
+        if grams.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let sql = format!(
-            "SELECT DISTINCT e.id, e.word, e.word_folded
-             FROM typo_keys AS keys
-             JOIN entries AS e ON e.id = keys.entry_id
-             WHERE keys.delete_key IN ({placeholders})
-               AND length(e.word_folded) BETWEEN ? AND ?
-             ORDER BY e.word_folded, e.id
-             LIMIT {MAX_TYPO_CANDIDATES}"
+        let index_table = if width == 3 {
+            "typo_trigrams"
+        } else {
+            "typo_grams"
+        };
+        let vocab_table = if width == 3 {
+            "typo_trigram_vocab"
+        } else {
+            "typo_gram_vocab"
+        };
+        let connection = self.store.connection();
+
+        // Look up each gram's document frequency so the spaced selection can
+        // prefer rare grams and keep the candidate scan small.
+        let mut frequencies = Vec::with_capacity(grams.len());
+        {
+            let sql = format!("SELECT doc FROM {vocab_table} WHERE term = ?1");
+            let mut statement = connection.prepare_cached(&sql)?;
+            for gram in &grams {
+                let count: Option<i64> = statement
+                    .query_row([gram], |row| row.get(0))
+                    .optional()?;
+                frequencies.push(count.unwrap_or(0));
+            }
+        }
+
+        // `distance_limit + 1` non-overlapping grams guarantee that at least one
+        // survives any match within the edit distance. The selected grams are
+        // only a filter; Levenshtein below decides the real result.
+        let selected = choose_spaced_grams(
+            &grams,
+            &frequencies,
+            distance_limit + 1,
+            width,
         );
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let mut parameters = keys.into_iter().map(Value::Text).collect::<Vec<_>>();
-        parameters.push(Value::Integer(
-            query_length.saturating_sub(distance_limit) as i64
-        ));
-        parameters.push(Value::Integer((query_length + distance_limit) as i64));
-
-        let mut statement = self.store.connection().prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(parameters.iter()), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
+        let minimum_length = query_length.saturating_sub(distance_limit) as i64;
+        let maximum_length = (query_length + distance_limit) as i64;
+        let expression = selected.join(" OR ");
+        let sql = format!(
+            "SELECT e.id, e.word, e.word_folded
+             FROM {index_table}
+             JOIN entries AS e ON e.id = {index_table}.rowid
+             WHERE {index_table} MATCH ?1
+               AND length(e.word_folded) BETWEEN ?2 AND ?3"
+        );
+        let mut statement = connection.prepare_cached(&sql)?;
+        let rows = statement.query_map(
+            params![expression, minimum_length, maximum_length],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
 
         let mut candidates = Vec::new();
         for row in rows {
@@ -329,6 +386,7 @@ impl<'store> SearchEngine<'store> {
                 .then_with(|| left.folded.cmp(&right.folded))
                 .then_with(|| left.id.cmp(&right.id))
         });
+        candidates.truncate(MAX_TYPO_CANDIDATES);
         Ok(candidates)
     }
 }

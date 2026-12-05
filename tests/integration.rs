@@ -336,6 +336,80 @@ fn deleting_a_document_removes_every_derived_index() {
 }
 
 #[test]
+fn indexes_nested_folders_and_skips_obsidian_state() {
+    let directory = temporary_dictionary("nested");
+    let nested = directory.join("s").join("se");
+    fs::create_dir_all(&nested).unwrap();
+    write_document(
+        &nested,
+        "serendipity.md",
+        &document(
+            "Serendipity",
+            "A fortunate discovery by chance.",
+            "Fortuity",
+        ),
+    );
+
+    let hidden = directory.join(".obsidian");
+    fs::create_dir_all(&hidden).unwrap();
+    write_document(
+        &hidden,
+        "workspace-note.md",
+        &document("Hidden", "This must not be indexed.", "Nowhere"),
+    );
+
+    let mut store = Store::open_in_memory().unwrap();
+    let report = Indexer::new(&directory).sync(&mut store).unwrap();
+
+    assert_eq!(report.entries, 1);
+    assert_eq!(store.stats().unwrap().entries, 1);
+
+    let engine = SearchEngine::new(&store);
+    assert!(engine.lookup("Serendipity").unwrap().is_some());
+    assert!(engine.lookup("Hidden").unwrap().is_none());
+
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn reindexes_after_entries_move_to_nested_folders() {
+    let directory = temporary_dictionary("moved");
+    write_document(
+        &directory,
+        "serendipity.md",
+        &document(
+            "Serendipity",
+            "A fortunate discovery by chance.",
+            "Fortuity",
+        ),
+    );
+
+    let mut store = Store::open_in_memory().unwrap();
+    let indexer = Indexer::new(&directory);
+    indexer.sync(&mut store).unwrap();
+
+    let nested = directory.join("s").join("se");
+    fs::create_dir_all(&nested).unwrap();
+    fs::rename(
+        directory.join("serendipity.md"),
+        nested.join("serendipity.md"),
+    )
+    .unwrap();
+    let report = indexer.sync(&mut store).unwrap();
+
+    assert_eq!(report.entries, 1);
+    assert_eq!(store.stats().unwrap().entries, 1);
+    assert!(SearchEngine::new(&store)
+        .lookup("Serendipity")
+        .unwrap()
+        .is_some());
+
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn failed_reindex_preserves_the_previous_index() {
     let directory = temporary_dictionary("rollback");
     write_document(
@@ -585,4 +659,216 @@ fn lint_reports_parse_and_duplicate_errors() {
     );
 
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn migrates_an_old_database_without_losing_entries() {
+    let directory = temporary_dictionary("migrate");
+    let database = directory.join("legacy.db");
+
+    {
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE entries (
+                    id INTEGER PRIMARY KEY,
+                    path TEXT NOT NULL UNIQUE,
+                    word TEXT NOT NULL,
+                    word_folded TEXT NOT NULL UNIQUE,
+                    part_of_speech TEXT NOT NULL,
+                    elegance INTEGER NOT NULL,
+                    formality INTEGER NOT NULL,
+                    rarity INTEGER NOT NULL,
+                    definition TEXT NOT NULL,
+                    source TEXT,
+                    examples TEXT NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL
+                );
+                CREATE TABLE entry_terms (
+                    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    term TEXT NOT NULL,
+                    folded TEXT NOT NULL,
+                    PRIMARY KEY (entry_id, kind, term)
+                ) WITHOUT ROWID;
+                CREATE INDEX entry_terms_folded_idx ON entry_terms(folded);
+                CREATE TABLE typo_keys (
+                    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                    delete_key TEXT NOT NULL,
+                    PRIMARY KEY (entry_id, delete_key)
+                ) WITHOUT ROWID;
+                CREATE INDEX typo_keys_lookup_idx ON typo_keys(delete_key);
+                CREATE VIRTUAL TABLE entry_fts USING fts5(
+                    word, definition, synonyms, antonyms, examples, source,
+                    tokenize = 'unicode61 remove_diacritics 2'
+                );
+                "#,
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO entries VALUES (
+                    1, 'serendipity.md', 'Serendipity', 'serendipity', 'noun',
+                    4, 3, 4, 'A fortunate discovery by chance.', NULL,
+                    'One.\nTwo.\nThree.', 0, 0
+                )",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO entry_terms VALUES (1, 'synonym', 'Fortuity', 'fortuity')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO entry_fts(rowid, word, definition, synonyms, antonyms, examples, source)
+                 VALUES (1, 'Serendipity', 'A fortunate discovery by chance.',
+                         'Fortuity', '', 'One.\nTwo.\nThree.', '')",
+                [],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 0).unwrap();
+    }
+
+    let store = Store::open(&database).unwrap();
+    assert_eq!(store.stats().unwrap().entries, 1);
+    assert_eq!(store.stats().unwrap().synonyms, 1);
+
+    let engine = SearchEngine::new(&store);
+    assert_eq!(
+        engine.lookup("SERENDIPITY").unwrap().unwrap().word,
+        "Serendipity"
+    );
+    assert_eq!(
+        engine.search("fortuity", 10).unwrap().hits[0].kind,
+        MatchKind::Synonym
+    );
+    assert!(
+        engine
+            .search("fortunate discovery", 10)
+            .unwrap()
+            .hits
+            .iter()
+            .any(|hit| hit.kind == MatchKind::Text)
+    );
+    assert_eq!(
+        engine.search("serendipitty", 10).unwrap().hits[0].kind,
+        MatchKind::Fuzzy
+    );
+
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn typo_candidates_match_brute_force() {
+    let directory = temporary_dictionary("typo-brute-force");
+    let words = [
+        "Cat",
+        "Cot",
+        "Cut",
+        "Cart",
+        "Cast",
+        "Coat",
+        "Dog",
+        "Doge",
+        "Dogs",
+        "A",
+        "An",
+        "Ant",
+        "Apple",
+        "Apply",
+        "Application",
+        "Serendipity",
+        "Serendipitous",
+        "Serendipitously",
+        "Élan",
+        "Elan",
+    ];
+
+    for (index, word) in words.iter().enumerate() {
+        write_document(
+            &directory,
+            &format!("entry_{index:03}.md"),
+            &document(
+                word,
+                &format!("Definition for {word}."),
+                &format!("syn{index}"),
+            ),
+        );
+    }
+
+    let mut store = Store::open_in_memory().unwrap();
+    Indexer::new(&directory).sync(&mut store).unwrap();
+    let engine = SearchEngine::new(&store);
+
+    for query in [
+        "ct",
+        "catt",
+        "cotx",
+        "dogsx",
+        "aple",
+        "anx",
+        "serendipitty",
+        "serendipitousx",
+        "élanx",
+    ] {
+        let folded = query.to_lowercase();
+        let length = folded.chars().count();
+        let distance_limit = if length < 5 { 1 } else { 2 };
+
+        let mut expected = words
+            .iter()
+            .filter_map(|word| {
+                let candidate = word.to_lowercase();
+                if !(length.saturating_sub(distance_limit)..=length + distance_limit)
+                    .contains(&candidate.chars().count())
+                {
+                    return None;
+                }
+                let distance = test_levenshtein(&folded, &candidate);
+                (distance <= distance_limit).then_some(Correction {
+                    word: (*word).to_owned(),
+                    distance,
+                })
+            })
+            .collect::<Vec<_>>();
+        expected.sort_by(|left, right| {
+            left.distance
+                .cmp(&right.distance)
+                .then_with(|| left.word.to_lowercase().cmp(&right.word.to_lowercase()))
+        });
+        expected.truncate(5);
+
+        let actual = engine.search(query, 10).unwrap().corrections;
+        assert_eq!(actual, expected, "typo corrections differed for {query:?}");
+    }
+
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+fn test_levenshtein(left: &str, right: &str) -> usize {
+    let left = left.chars().collect::<Vec<_>>();
+    let right = right.chars().collect::<Vec<_>>();
+    let mut previous = (0..=right.len()).collect::<Vec<_>>();
+    let mut current = vec![0; right.len() + 1];
+
+    for (left_index, left_character) in left.iter().enumerate() {
+        current[0] = left_index + 1;
+        for (right_index, right_character) in right.iter().enumerate() {
+            let substitution =
+                previous[right_index] + usize::from(left_character != right_character);
+            let insertion = current[right_index] + 1;
+            let deletion = previous[right_index + 1] + 1;
+            current[right_index + 1] = substitution.min(insertion).min(deletion);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+
+    previous[right.len()]
 }

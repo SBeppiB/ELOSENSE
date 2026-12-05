@@ -1058,7 +1058,8 @@ kbd {
   line-height: 1.5;
 }
 
-.field select {
+.field select,
+.field input[type="number"] {
   width: 100%;
   margin-top: 6px;
   padding: 8px 10px;

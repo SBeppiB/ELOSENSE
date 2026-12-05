@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use elosense::{Entry, Indexer, MatchKind, SearchEngine, SearchResponse, Store};
@@ -21,6 +23,7 @@ COMMANDS:
     show <word>         Show one exact entry
     stats               Show index counts
     lint                Validate the Markdown dictionary
+    organize            Move entries into nested letter folders for Obsidian
     help                Show this help
 
 OPTIONS:
@@ -102,6 +105,14 @@ fn run() -> Result<ExitCode, String> {
             println!("antonyms: {}", stats.antonyms);
             Ok(ExitCode::SUCCESS)
         }
+        Command::Organize => {
+            let moved = organize_dictionary(&options.dictionary)?;
+            println!(
+                "Organized {moved} entries into nested folders in {}.",
+                options.dictionary.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Lint => {
             let report = Indexer::new(&options.dictionary)
                 .lint()
@@ -128,6 +139,107 @@ fn run() -> Result<ExitCode, String> {
 
 fn open_store(options: &Options) -> Result<Store, String> {
     Store::open(&options.database).map_err(|error| error.to_string())
+}
+
+/// Moves every Markdown entry into a two-level folder based on its word, for
+/// example `Serendipity` becomes `s/se/serendipity.md`. The filename itself is
+/// left alone so existing wiki links keep resolving in Obsidian.
+fn organize_dictionary(root: &Path) -> Result<usize, String> {
+    if !root.is_dir() {
+        return Err(format!("dictionary directory not found: {}", root.display()));
+    }
+
+    let mut files = Vec::new();
+    collect_markdown_files(root, &mut files)?;
+    files.sort();
+
+    let mut moves = Vec::new();
+    let mut targets = HashSet::new();
+
+    for source in files {
+        let text = fs::read_to_string(&source)
+            .map_err(|error| format!("{}: {error}", source.display()))?;
+        let entry = elosense::entry::parse_markdown(&text)
+            .map_err(|error| format!("{}: {error}", source.display()))?;
+        let file_name = source
+            .file_name()
+            .ok_or_else(|| format!("invalid file path: {}", source.display()))?;
+        let target = root.join(nested_folder(&entry.word)).join(file_name);
+
+        if target == source {
+            continue;
+        }
+        if !targets.insert(target.clone()) {
+            return Err(format!(
+                "two entries would be moved to the same path: {}",
+                target.display()
+            ));
+        }
+        if target.exists() {
+            return Err(format!("target already exists: {}", target.display()));
+        }
+        moves.push((source, target));
+    }
+
+    for (source, target) in &moves {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        fs::rename(source, target)
+            .map_err(|error| format!("{} -> {}: {error}", source.display(), target.display()))?;
+    }
+
+    Ok(moves.len())
+}
+
+fn collect_markdown_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries = fs::read_dir(directory)
+        .map_err(|error| format!("{}: {error}", directory.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+
+        if file_type.is_dir() {
+            let hidden = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.'));
+            if !hidden {
+                collect_markdown_files(&path, files)?;
+            }
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            files.push(path);
+        }
+    }
+
+    Ok(())
+}
+
+fn nested_folder(word: &str) -> PathBuf {
+    let letters: String = word
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    let mut characters = letters.chars();
+    let first = characters.next().unwrap_or('_');
+
+    let mut folder = PathBuf::from(first.to_string());
+    if let Some(second) = characters.next() {
+        folder.push(format!("{first}{second}"));
+    }
+    folder
 }
 
 fn print_search(response: &SearchResponse) {
@@ -264,6 +376,7 @@ enum Command {
     Show,
     Stats,
     Lint,
+    Organize,
     Help,
 }
 
@@ -351,7 +464,13 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         Command::Search | Command::Suggest | Command::Show if query.is_empty() => {
             return Err("this command requires a query".to_owned());
         }
-        Command::Index | Command::Stats | Command::Lint | Command::Help if !query.is_empty() => {
+        Command::Index
+        | Command::Stats
+        | Command::Lint
+        | Command::Organize
+        | Command::Help
+            if !query.is_empty() =>
+        {
             return Err("unexpected argument for this command".to_owned());
         }
         _ => {}
@@ -374,6 +493,7 @@ fn parse_command(value: &str) -> Result<Command, String> {
         "show" => Ok(Command::Show),
         "stats" => Ok(Command::Stats),
         "lint" => Ok(Command::Lint),
+        "organize" => Ok(Command::Organize),
         "help" => Ok(Command::Help),
         _ => Err(format!("unknown command `{value}`\n\n{USAGE}")),
     }

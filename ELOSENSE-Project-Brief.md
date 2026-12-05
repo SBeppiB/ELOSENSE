@@ -156,7 +156,7 @@ Rules enforced by `src/entry.rs`:
 - Required keys: `word`, `part_of_speech`, `elegance`, `formality`, `rarity`.
 - `elegance`, `formality`, and `rarity` must be integers from 1 to 5.
 - `## Definition` is required and must be non-empty.
-- `## Examples` is required and must contain exactly three list items.
+- `## Examples` is optional and may contain up to three list items.
 - `## Synonyms`, `## Antonyms`, and `## Source` are optional.
 - Duplicate section headings are rejected.
 - Wiki links are reduced to their target: `[[target|alias]]`,
@@ -427,7 +427,7 @@ prerequisite, not a source-code failure.
 ### What the tests actually cover
 
 - Parser: complete entry, CRLF/quoted values, missing metadata, out-of-range
-  levels, exactly three examples, duplicate sections, case folding.
+  levels, up to three examples, duplicate sections, case folding.
 - Search helpers: safe prefix FTS query construction, prefix upper bound.
 - Typo: deletion variants, Levenshtein distance, length-based edit distance.
 - Integration: index/search/update/delete, duplicate-word rejection, stage

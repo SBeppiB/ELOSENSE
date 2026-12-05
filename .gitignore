@@ -37,3 +37,10 @@
 Thumbs.db
 .vscode/
 .idea/
+
+# Obsidian vault state (the Markdown entries stay tracked)
+.obsidian/
+
+# Optional local WordNet data and Python caches
+/tools/wordnet/
+__pycache__/

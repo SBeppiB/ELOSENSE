@@ -28,6 +28,10 @@
             <span class="rail-glyph" aria-hidden="true">↻</span>
             Reindex
           </button>
+          <button class="rail-action" type="button" data-import>
+            <span class="rail-glyph" aria-hidden="true">＋</span>
+            Add words
+          </button>
           <button class="rail-action" type="button" data-settings>
             <span class="rail-glyph" aria-hidden="true">⚙</span>
             Settings
@@ -126,6 +130,19 @@
                 <span class="field-hint">Mark results as exact, prefix, synonym, fuzzy, or definition.</span>
               </span>
             </label>
+          </section>
+
+          <section class="settings-group">
+            <h3 class="settings-heading">Add words</h3>
+            <p class="field-hint">
+              Import the next batch from the built-in WordNet dictionary. Existing
+              words are never overwritten. The index updates automatically.
+            </p>
+            <label class="field">
+              <span class="field-label">Words to import</span>
+              <input id="import-limit" type="number" min="100" max="10000" step="100" value="1000" />
+            </label>
+            <button class="button button-primary" type="button" data-import>Import words</button>
           </section>
 
           <section class="settings-group">

@@ -50,7 +50,7 @@ impl std::error::Error for EntryError {}
 ///
 /// Required front matter keys are `word`, `part_of_speech`, `elegance`,
 /// `formality`, and `rarity`. The body must contain a non-empty `Definition`
-/// section and exactly three list items in the `Examples` section.
+/// section. `Examples` is optional and may contain up to three list items.
 pub fn parse_markdown(source: &str) -> Result<Entry, EntryError> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let (front_matter, body) = split_front_matter(source)?;
@@ -294,9 +294,7 @@ fn wiki_links(text: &str) -> Vec<String> {
 
 fn parse_examples(section: Option<&str>) -> Result<Vec<String>, EntryError> {
     let Some(section) = section else {
-        return Err(EntryError::new(
-            "missing required `## Examples` section with exactly three list items",
-        ));
+        return Ok(Vec::new());
     };
 
     let mut examples = Vec::new();
@@ -314,9 +312,9 @@ fn parse_examples(section: Option<&str>) -> Result<Vec<String>, EntryError> {
         }
     }
 
-    if examples.len() != 3 {
+    if examples.len() > 3 {
         return Err(EntryError::new(format!(
-            "`## Examples` must contain exactly three items, found {}",
+            "`## Examples` must contain at most three items, found {}",
             examples.len()
         )));
     }
@@ -432,11 +430,24 @@ The occurrence of a fortunate discovery by chance.
     }
 
     #[test]
-    fn requires_exactly_three_examples() {
+    fn allows_up_to_three_examples() {
         let document = valid_document().replace("3. She trusted serendipity over planning.\n", "");
-        let error = parse_markdown(&document).unwrap_err();
+        let entry = parse_markdown(&document).unwrap();
+        assert_eq!(entry.examples.len(), 2);
 
-        assert!(error.to_string().contains("exactly three"));
+        let document = valid_document()
+            .replace("1. A serendipity brought them together.\n", "")
+            .replace("2. The discovery was pure serendipity.\n", "")
+            .replace("3. She trusted serendipity over planning.\n", "");
+        let entry = parse_markdown(&document).unwrap();
+        assert!(entry.examples.is_empty());
+
+        let document = valid_document().replace(
+            "## Source",
+            "4. A fourth example is not allowed.\n\n## Source",
+        );
+        let error = parse_markdown(&document).unwrap_err();
+        assert!(error.to_string().contains("at most three"));
     }
 
     #[test]

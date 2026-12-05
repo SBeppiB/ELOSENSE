@@ -1,18 +1,27 @@
 //! Incremental dictionary indexing.
 //!
-//! A directory scan reads and hashes each Markdown file. Only files whose
-//! content hash differs from the stored value are parsed and written; removed
-//! files and their derived rows are deleted. All writes for a scan happen in
-//! one transaction.
+//! A directory scan records each Markdown file in a temporary SQLite table,
+//! then processes files in bounded keyset batches. Only files whose content
+//! hash differs from the stored value are parsed and written; removed files
+//! and their derived rows are deleted. Each batch is its own transaction, so an
+//! interrupted import resumes from the last committed batch on the next run
+//! instead of starting over.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use rusqlite::Connection;
+
 use crate::entry::{EntryError, fold_word, parse_markdown};
 use crate::store::{self, DocumentState, Store, StoreError};
+
+/// Number of files processed per transaction. Larger batches reduce commit
+/// overhead; smaller batches bound the write-ahead log and the amount of work
+/// lost if a pass is interrupted.
+const BATCH_SIZE: i64 = 2_000;
 
 /// Summary of one indexing pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,6 +56,7 @@ pub struct Indexer {
 #[derive(Debug)]
 pub enum IndexError {
     DictionaryNotFound(PathBuf),
+    EmptyDictionary(PathBuf),
     Io {
         path: PathBuf,
         source: std::io::Error,
@@ -68,6 +78,11 @@ impl fmt::Display for IndexError {
                     path.display()
                 )
             }
+            Self::EmptyDictionary(path) => write!(
+                formatter,
+                "dictionary contains no Markdown files: {}; refusing to remove the existing index",
+                path.display()
+            ),
             Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
             Self::Parse { path, source } => write!(formatter, "{}: {source}", path.display()),
             Self::Store(error) => error.fmt(formatter),
@@ -79,6 +94,7 @@ impl std::error::Error for IndexError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::DictionaryNotFound(_) => None,
+            Self::EmptyDictionary(_) => None,
             Self::Io { source, .. } => Some(source),
             Self::Parse { source, .. } => Some(source),
             Self::Store(error) => Some(error),
@@ -92,6 +108,12 @@ impl From<StoreError> for IndexError {
     }
 }
 
+impl From<rusqlite::Error> for IndexError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Store(StoreError::from(error))
+    }
+}
+
 impl Indexer {
     /// Creates an indexer for a dictionary directory.
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -101,112 +123,212 @@ impl Indexer {
     /// Synchronizes the database with the Markdown dictionary.
     ///
     /// Every file is read and fingerprinted, but only changed content is parsed
-    /// and written. A parse or database failure rolls back the whole pass,
-    /// leaving the previous index intact.
+    /// and written. Writes are committed in bounded batches so a multi-million
+    /// entry import neither loads the dictionary into memory nor keeps one
+    /// unbounded transaction open.
     pub fn sync(&self, store: &mut Store) -> Result<IndexReport, IndexError> {
-        let documents = self.scan()?;
-        let indexed = store::document_states(store.connection())?;
-        let current_paths = documents
-            .iter()
-            .map(|document| document.relative_path.as_str())
-            .collect::<HashSet<_>>();
-        let removed_paths = indexed
-            .keys()
-            .filter(|path| !current_paths.contains(path.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
+        self.validate_root()?;
 
-        let mut report = IndexReport {
-            removed: removed_paths.len(),
-            ..IndexReport::default()
-        };
+        let mut connection = store.connection_mut();
+        let mut report = self.sync_connection(&mut connection)?;
+        report.entries = store.stats()?.entries;
+        Ok(report)
+    }
 
-        let transaction = store
-            .connection_mut()
-            .transaction()
-            .map_err(StoreError::from)?;
+    fn sync_connection(&self, connection: &mut Connection) -> Result<IndexReport, IndexError> {
+        connection.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS sync_seen (
+                 path      TEXT PRIMARY KEY,
+                 mtime_ns  INTEGER NOT NULL,
+                 size_bytes INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             DELETE FROM sync_seen;",
+        )?;
 
-        for path in &removed_paths {
-            store::delete_document(&transaction, path)?;
+        {
+            let scan = connection.unchecked_transaction()?;
+            {
+                let mut insert = scan.prepare(
+                    "INSERT OR IGNORE INTO sync_seen (path, mtime_ns, size_bytes)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                let root = self.root.clone();
+                walk_directory(&self.root, &mut |path| {
+                    let metadata = fs::metadata(path).map_err(|source| IndexError::Io {
+                        path: path.to_owned(),
+                        source,
+                    })?;
+                    let modified = metadata.modified().map_err(|source| IndexError::Io {
+                        path: path.to_owned(),
+                        source,
+                    })?;
+                    let mtime_ns = modified
+                        .duration_since(UNIX_EPOCH)
+                        .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
+                        .unwrap_or(0);
+
+                    insert.execute(rusqlite::params![
+                        relative_path(&root, path),
+                        mtime_ns,
+                        metadata.len().min(i64::MAX as u64) as i64,
+                    ])?;
+                    Ok(())
+                })?;
+            }
+            scan.commit()?;
         }
 
-        for document in documents {
-            let source =
-                fs::read_to_string(&document.absolute_path).map_err(|source| IndexError::Io {
-                    path: document.absolute_path.clone(),
-                    source,
-                })?;
-            let state = DocumentState {
-                mtime_ns: document.mtime_ns,
-                size_bytes: document.size_bytes,
-                content_hash: content_hash(source.as_bytes()) as i64,
+        let mut report = IndexReport::default();
+
+        // An empty directory must not silently delete a populated index. This
+        // usually means the configured dictionary path is wrong.
+        let seen: i64 =
+            connection.query_row("SELECT COUNT(*) FROM sync_seen", [], |row| row.get(0))?;
+        if seen == 0 {
+            let stored: i64 =
+                connection.query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))?;
+            if stored > 0 {
+                return Err(IndexError::EmptyDictionary(self.root.clone()));
+            }
+        }
+
+        let mut cursor = String::new();
+
+        loop {
+            let batch = {
+                let mut statement = connection.prepare(
+                    "SELECT s.path, s.mtime_ns, s.size_bytes, e.content_hash
+                     FROM sync_seen AS s
+                     LEFT JOIN entries AS e ON e.path = s.path
+                     WHERE s.path > ?1
+                     ORDER BY s.path
+                     LIMIT ?2",
+                )?;
+                statement
+                    .query_map(rusqlite::params![cursor, BATCH_SIZE], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
             };
 
-            if let Some(previous) = indexed.get(&document.relative_path) {
-                if previous.content_hash == state.content_hash {
-                    report.unchanged += 1;
-                    continue;
-                }
-                report.updated += 1;
-            } else {
-                report.added += 1;
+            if batch.is_empty() {
+                break;
             }
+            cursor = batch.last().map(|row| row.0.clone()).unwrap_or_default();
 
-            let entry = parse_markdown(&source).map_err(|source| IndexError::Parse {
-                path: document.absolute_path.clone(),
-                source,
-            })?;
+            let transaction = connection.transaction().map_err(StoreError::from)?;
+            for (relative, mtime_ns, size_bytes, previous_hash) in batch {
+                let absolute = self.root.join(Path::new(&relative));
+                let source =
+                    fs::read_to_string(&absolute).map_err(|source| IndexError::Io {
+                        path: absolute.clone(),
+                        source,
+                    })?;
+                let state = DocumentState {
+                    mtime_ns,
+                    size_bytes,
+                    content_hash: content_hash(source.as_bytes()) as i64,
+                };
 
-            store::upsert_document(&transaction, &document.relative_path, &entry, state)?;
+                match previous_hash {
+                    Some(hash) if hash == state.content_hash => {
+                        report.unchanged += 1;
+                        continue;
+                    }
+                    Some(_) => report.updated += 1,
+                    None => report.added += 1,
+                }
+
+                let entry = parse_markdown(&source).map_err(|source| IndexError::Parse {
+                    path: absolute,
+                    source,
+                })?;
+
+                store::upsert_document(&transaction, &relative, &entry, state)?;
+            }
+            transaction.commit().map_err(StoreError::from)?;
         }
 
-        transaction.commit().map_err(StoreError::from)?;
-        report.entries = store.stats()?.entries;
+        loop {
+            let removed = {
+                let mut statement = connection.prepare(
+                    "SELECT id
+                     FROM entries
+                     WHERE path NOT IN (SELECT path FROM sync_seen)
+                     ORDER BY id
+                     LIMIT ?1",
+                )?;
+                statement
+                    .query_map([BATCH_SIZE], |row| row.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            if removed.is_empty() {
+                break;
+            }
+
+            let transaction = connection.transaction().map_err(StoreError::from)?;
+            for id in &removed {
+                store::delete_entry(&transaction, *id)?;
+            }
+            transaction.commit().map_err(StoreError::from)?;
+            report.removed += removed.len();
+        }
+
+        connection.execute("DELETE FROM sync_seen", [])?;
+        connection.execute_batch("PRAGMA optimize;")?;
         Ok(report)
     }
 
     /// Validates every Markdown file without touching the database.
     pub fn lint(&self) -> Result<LintReport, IndexError> {
-        let documents = self.scan()?;
-        let mut report = LintReport {
-            checked: documents.len(),
-            ..LintReport::default()
-        };
-        let mut words: HashMap<String, String> = HashMap::new();
+        self.validate_root()?;
 
-        for document in documents {
-            let source =
-                fs::read_to_string(&document.absolute_path).map_err(|source| IndexError::Io {
-                    path: document.absolute_path.clone(),
-                    source,
-                })?;
+        let mut report = LintReport::default();
+        let mut words: HashMap<String, String> = HashMap::new();
+        let root = self.root.clone();
+
+        walk_directory(&self.root, &mut |path| {
+            let source = fs::read_to_string(path).map_err(|source| IndexError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+            let relative = relative_path(&root, path);
+            report.checked += 1;
 
             match parse_markdown(&source) {
                 Ok(entry) => {
                     let folded = fold_word(&entry.word);
                     if let Some(existing) = words.get(&folded) {
                         report.issues.push(LintIssue {
-                            path: document.relative_path,
+                            path: relative,
                             message: format!(
                                 "duplicate word `{}` (also in `{existing}`)",
                                 entry.word
                             ),
                         });
                     } else {
-                        words.insert(folded, document.relative_path);
+                        words.insert(folded, relative);
                     }
                 }
                 Err(error) => report.issues.push(LintIssue {
-                    path: document.relative_path,
+                    path: relative,
                     message: error.to_string(),
                 }),
             }
-        }
+
+            Ok(())
+        })?;
 
         Ok(report)
     }
 
-    fn scan(&self) -> Result<Vec<ScannedDocument>, IndexError> {
+    fn validate_root(&self) -> Result<(), IndexError> {
         let metadata = fs::metadata(&self.root).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 IndexError::DictionaryNotFound(self.root.clone())
@@ -222,38 +344,14 @@ impl Indexer {
             return Err(IndexError::DictionaryNotFound(self.root.clone()));
         }
 
-        let mut files = Vec::new();
-        walk_directory(&self.root, &mut files)?;
-        files.sort();
-
-        files
-            .into_iter()
-            .map(|path| {
-                let metadata = fs::metadata(&path).map_err(|source| IndexError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-                let modified = metadata.modified().map_err(|source| IndexError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-                let mtime_ns = modified
-                    .duration_since(UNIX_EPOCH)
-                    .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
-                    .unwrap_or(0);
-
-                Ok(ScannedDocument {
-                    relative_path: relative_path(&self.root, &path),
-                    absolute_path: path,
-                    mtime_ns,
-                    size_bytes: metadata.len().min(i64::MAX as u64) as i64,
-                })
-            })
-            .collect()
+        Ok(())
     }
 }
 
-fn walk_directory(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), IndexError> {
+fn walk_directory(
+    directory: &Path,
+    visitor: &mut impl FnMut(&Path) -> Result<(), IndexError>,
+) -> Result<(), IndexError> {
     let mut entries = fs::read_dir(directory)
         .map_err(|source| IndexError::Io {
             path: directory.to_owned(),
@@ -274,13 +372,21 @@ fn walk_directory(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), Inde
         })?;
 
         if file_type.is_dir() {
-            walk_directory(&path, files)?;
+            // Obsidian stores vault state under `.obsidian`, and other tools use
+            // hidden folders for metadata. They are not dictionary entries.
+            let hidden = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.'));
+            if !hidden {
+                walk_directory(&path, visitor)?;
+            }
         } else if file_type.is_file()
             && path
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
         {
-            files.push(path);
+            visitor(&path)?;
         }
     }
 
@@ -304,11 +410,4 @@ fn content_hash(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
-}
-
-struct ScannedDocument {
-    relative_path: String,
-    absolute_path: PathBuf,
-    mtime_ns: i64,
-    size_bytes: i64,
 }
